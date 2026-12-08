@@ -47,6 +47,9 @@ class Core(private val ctx: Context, private val store: Store, private val ui: L
         val REF = listOf("rpm", "speed", "load", "coolant", "oil", "iat", "ambient", "voltage", "boost_act", "boost_cmd",
             "rail_act", "rail_cmd", "maf", "lambda", "throttle", "pedal", "baro", "runtime")
         private const val DIESEL_AFR = 14.5; private const val DIESEL_KG_L = 0.835
+        private const val MAX_METING_GAT_MS = 2_000L              // turbo/raildruk: langer zonder nieuwe meting = opnieuw tellen
+        private const val VICTRON_MAX_OUD_MS = 90_000L            // gelijk aan VIC_AGE in DashRenderer
+        private val VICTRON_PREFIX = listOf("orion_", "shunt_", "mppt_")
         /** DID's die al geverifieerd zijn (logs/did_rapport.md, r >= 0,98); worden bij het onderzoek overgeslagen (did_skip_verified). */
         private val VERIFIED_DIDS = setOf("2018", "621B", "2004", "6062", "60BE", "202A", "202F", "2039", "6063", "2042", "2038",
             "61D9", "2016", "2034", "60BA", "606C", "6093", "6097", "609D")
@@ -433,12 +436,16 @@ class Core(private val ctx: Context, private val store: Store, private val ui: L
      * Voorwaarde moet `needS` seconden aanhouden ÉN in minstens 3 nieuwe metingen van `src` gelden.
      * Alleen de klok tellen gaf vals rood: na een korte verbindingshapering bleef een oude meetwaarde staan
      * en telde de tijd door (raildruk 15 nov 10:37, één meting van 27 %).
+     * Met `maxGatMs` begint het tellen opnieuw na een gat in de metingen: anders telden 3 losse pieken met
+     * seconden ertussen als aanhoudend (turbo, 1 dec 13:06).
      */
-    private fun dur(key: String, cond: Boolean, needS: Double, src: String): Boolean {
+    private fun dur(key: String, cond: Boolean, needS: Double, src: String, maxGatMs: Long = Long.MAX_VALUE): Boolean {
         val now = System.currentTimeMillis()
         if (!cond) { since.remove(key); hits.remove(key); lastSeen.remove(key); return false }
-        val s = since.getOrPut(key) { now }
         val upd = updated[src] ?: 0L
+        val vorige = lastSeen[key]
+        if (vorige != null && (upd - vorige > maxGatMs || now - upd > maxGatMs)) clearDur(key)
+        val s = since.getOrPut(key) { now }
         if (lastSeen[key] != upd) { lastSeen[key] = upd; hits[key] = (hits[key] ?: 0) + 1 }
         return now - s >= needS * 1000 && (hits[key] ?: 0) >= 3
     }
@@ -453,7 +460,8 @@ class Core(private val ctx: Context, private val store: Store, private val ui: L
         if (rpm > 500) { if (engineOn == 0L) engineOn = System.currentTimeMillis() } else engineOn = 0
         val runningMs = if (engineOn == 0L) 0L else System.currentTimeMillis() - engineOn
         val k = c.getJSONObject("coolant_koud"); val cool = d("coolant")
-        if (cool != null && (d("runtime") ?: 0.0) > k.getDouble("na_s") && (d("speed") ?: 0.0) > 0 && cool < k.getDouble("onder")) {
+        // Rijtijd telt, niet motorlooptijd: lang stationair warmt de diesel nauwelijks op en gaf vals alarm (ritten 26-28 nov).
+        if (cool != null && tripActive && trip.optDouble("rijtijd_s", 0.0) > k.getDouble("na_s") && (d("speed") ?: 0.0) > 0 && cool < k.getDouble("onder")) {
             a["coolant"] = "oranje"; a["coolant_reden"] = "Te koud na lang rijden: thermostaat?"
         }
         // Turbo- en raildrukafwijking pas beoordelen als de motor ≥10 s draait: met contact aan en motor uit
@@ -461,10 +469,14 @@ class Core(private val ctx: Context, private val store: Store, private val ui: L
         for (key in listOf("boost_dev", "rail_dev")) {
             val v = d(key)
             // Turbotekort pas vanaf 1800 rpm: daaronder loopt de turbo bij optrekken normaal achter (rit 8 nov).
-            val lowRpm = key == "boost_dev" && rpm < 1800
-            if (v == null || runningMs < 10_000 || lowRpm) { clearDur(key + "_r", key + "_o"); continue }
+            // En pas vanaf 20 % last: bij afremmen op de motor (last 0 %) ligt de druk onder de vraag (rit 26 nov).
+            val geenTurboOordeel = key == "boost_dev" && (rpm < 1800 || (d("load") ?: 0.0) < 20)
+            if (v == null || runningMs < 10_000 || geenTurboOordeel) { clearDur(key + "_r", key + "_o"); continue }
             val t = c.getJSONObject(key); val du = t.getDouble("duur_s"); val src = if (key == "boost_dev") "boost_act" else "rail_act"
-            a[key] = if (dur(key + "_r", v >= t.getDouble("rood"), du, src)) "rood" else if (dur(key + "_o", v >= t.getDouble("oranje"), du, src)) "oranje" else "ok"
+            // Beide tellers elke keer bijwerken, anders ziet de oranje-teller na een rood alarm een 'gat'.
+            val rood = dur(key + "_r", v >= t.getDouble("rood"), du, src, MAX_METING_GAT_MS)
+            val oranje = dur(key + "_o", v >= t.getDouble("oranje"), du, src, MAX_METING_GAT_MS)
+            a[key] = if (rood) "rood" else if (oranje) "oranje" else "ok"
         }
         // Accuspanning pas 30 s na de start beoordelen (Mercedes laadt pas na enkele seconden; getest 2026-11-08).
         // Te laag pas na 'duur_s' aanhoudend: het Mercedes-laadbeheer laat de spanning tijdens het rijden
@@ -542,12 +554,14 @@ class Core(private val ctx: Context, private val store: Store, private val ui: L
             // Vaste tijdsloten van 1 s (voorheen lastLog = now: met ~0,17 s cyclus gaf dat 1,0-1,17 s tussen rijen en ~88 % gelogde seconden).
             // Loopt het >1,5 s achter (verbindingsgat), dan opnieuw uitlijnen: geen inhaal-rijen, en een echt gat blijft zichtbaar.
             lastLog = if (now - lastLog > 1500) now else lastLog + 1000
-            val h = JSONObject().put("t", now); for (k in LOG_KEYS) values[k]?.let { h.put(k, it) }
+            // Valt de Victron-ontvangst weg, dan het veld leeg laten in plaats van de oude waarde herhalen (4 dec, 34 min).
+            fun vers(k: String): Any? = if (VICTRON_PREFIX.any { k.startsWith(it) } && now - (updated[k] ?: 0L) > VICTRON_MAX_OUD_MS) null else values[k]
+            val h = JSONObject().put("t", now); for (k in LOG_KEYS) vers(k)?.let { h.put(k, it) }
             synchronized(history) { history.addLast(h); while (history.size > 900) history.removeFirst() }
             if (tripActive && ((rpm ?: 0.0) > 0 || now - lastEngine < 60_000)) {
                 val worst = alarms.filterKeys { !it.endsWith("reden") }.values.maxByOrNull { when (it) { "rood" -> 2; "oranje" -> 1; else -> 0 } } ?: "ok"
                 csv.append(tsSec.format(Date(now))).append(';')
-                    .append(LOG_KEYS.joinToString(";") { k -> values[k]?.let { fmtRaw(it).replace('.', ',') } ?: "" })
+                    .append(LOG_KEYS.joinToString(";") { k -> vers(k)?.let { fmtRaw(it).replace('.', ',') } ?: "" })
                     .append(';').append(worst).append('\n')
                 health.sample(values, now)
             }
@@ -595,6 +609,8 @@ class Core(private val ctx: Context, private val store: Store, private val ui: L
             val live = JSONObject(store.get("trip_live", "{}"))
             if (live.has("trip") && now - live.optLong("lastEngine", 0) < TRIP_END_MS) {
                 trip = live.getJSONObject("trip").put("_last", 0); health = TripHealth(live.optJSONObject("health"))
+                // Na een herstart is er nog geen ritbestand: zonder dit bleef de log alleen in het geheugen (rit 20 nov 12:19).
+                if (logfile.isEmpty()) openRitlog(now)
                 tripActive = true; logEvent("rit", "Rit hervat"); return
             }
         } catch (_: Exception) {}
@@ -606,10 +622,14 @@ class Core(private val ctx: Context, private val store: Store, private val ui: L
         val dip = volts.filter { now - it.first <= 10_000 }.minOfOrNull { it.second }
         if (dip != null && volts.count { now - it.first <= 10_000 } >= 3) health.single["startdip"] = dip
         d("coolant")?.let { if (it <= 40) health.coldStart = now }
-        logfile = "rit_${fileFmt.format(Date(now))}.csv"
-        csv.append("tijd;").append(LOG_KEYS.joinToString(";")).append(";alarm\n")
+        openRitlog(now)
         tripActive = true
         logEvent("rit", "Rit gestart")
+    }
+
+    private fun openRitlog(now: Long) {
+        logfile = "rit_${fileFmt.format(Date(now))}.csv"
+        csv.append("tijd;").append(LOG_KEYS.joinToString(";")).append(";alarm\n")
     }
 
     @Synchronized
